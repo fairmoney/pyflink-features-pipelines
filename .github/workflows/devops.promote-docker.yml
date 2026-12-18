@@ -1,0 +1,87 @@
+name: DevOps Workflow called to promote a validated image to production
+on:
+  workflow_call:
+    inputs:
+      image:
+        type: string
+        required: true
+      aws_non_prod_identity_pool_id:
+        description: >-
+          Set together with aws_production_identity_pool_id, or leave both empty (default): the job then pulls and
+          pushes with the runner's AWS credentials. Set to the ID of the non-prod Cognito identity pool
+          (eu-west-1:<uuid>): the job exchanges its GitHub OIDC token at the pool for the credentials of the role the
+          pool grants, tagged with the ID of the calling repository, and pulls the image with those instead of the
+          runner's. A failed exchange fails the job. The calling job needs permissions id-token: write and
+          contents: read (setting permissions drops every scope not listed).
+        required: false
+        type: string
+        default: ''
+      aws_production_identity_pool_id:
+        description: >-
+          ID of the production Cognito identity pool (eu-west-1:<uuid>), whose role pushes the image. That role is
+          granted only to jobs of the master branch, and reaches only the production ECR repositories tagged
+          github_repository_id = the calling repository's ID.
+        required: false
+        type: string
+        default: ''
+    outputs:
+      image:
+        description: The resulting image
+        value: ${{ jobs.pull_request_build.outputs.image }}
+    secrets: {}
+env:
+  PRODUCTION_REGISTRY: 878858384475.dkr.ecr.eu-west-1.amazonaws.com
+  NON_PROD_REGISTRY: 027159582536.dkr.ecr.eu-west-1.amazonaws.com
+jobs:
+  promote_docker:
+    timeout-minutes: 60
+    runs-on: [self-hosted, standard-runner]
+    outputs:
+      image: ${{ steps.push.outputs.IMAGE }}
+    steps:
+      - name: get production image name
+        env:
+          NON_PROD_POOL: ${{ inputs.aws_non_prod_identity_pool_id }}
+          PRODUCTION_POOL: ${{ inputs.aws_production_identity_pool_id }}
+        run: |
+          # one account's pool without the other would mix the role of a pool with the runner's credentials
+          if [[ -n "$NON_PROD_POOL" && -z "$PRODUCTION_POOL" ]] || [[ -z "$NON_PROD_POOL" && -n "$PRODUCTION_POOL" ]]; then
+            echo "::error::set both aws_non_prod_identity_pool_id and aws_production_identity_pool_id, or neither"
+            exit 1
+          fi
+          IMAGE=$(echo ${{ inputs.image }} | sed "s/^${{ env.NON_PROD_REGISTRY }}/${{ env.PRODUCTION_REGISTRY }}/")
+          echo "TARGET_IMAGE=${IMAGE}" >> $GITHUB_ENV
+
+      # Opt-in: one role per account for every repository, limited to the ECR repositories of the calling repository.
+      # The action exchanges the job's GitHub OIDC token at the account's identity pool and exports the credentials of
+      # the role the pool grants, replacing the ones exported before it: the pull runs under the non-prod role and the
+      # push under the production one. No docker login: the runner's docker config has the ecr-login credential
+      # helper, which reads the exported credentials before the runner's own and does not fall back to them.
+      - name: get non-prod AWS credentials from the identity pool
+        if: inputs.aws_non_prod_identity_pool_id != ''
+        uses: fairmoney/github-actions/actions/aws-credentials/identity-pool@v1
+        with:
+          identity-pool-id: ${{ inputs.aws_non_prod_identity_pool_id }}
+          aws-region: eu-west-1
+
+      - name: pull image from non-prod
+        run: |
+          docker pull ${{ inputs.image }}
+          docker tag ${{ inputs.image }} ${{ env.TARGET_IMAGE }}
+
+      - name: get production AWS credentials from the identity pool
+        if: inputs.aws_production_identity_pool_id != ''
+        uses: fairmoney/github-actions/actions/aws-credentials/identity-pool@v1
+        with:
+          identity-pool-id: ${{ inputs.aws_production_identity_pool_id }}
+          aws-region: eu-west-1
+
+      - name: push image to production
+        run: |
+          docker push ${{ env.TARGET_IMAGE }}
+
+      - name: generate report
+        run: |
+          echo "# Production image" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "\`${{ env.TARGET_IMAGE }}\`" >> $GITHUB_STEP_SUMMARY
