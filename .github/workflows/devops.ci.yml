@@ -1,0 +1,116 @@
+name: Workflow called to run reusable CI steps
+on:
+  workflow_call:
+    inputs:
+      dockerfile:
+        required: false
+        type: string
+        default: Dockerfile
+      image:
+        required: true
+        type: string
+      ci_image:
+        required: false
+        type: string
+        default: ci:test
+      command:
+        required: true
+        type: string
+      target:
+        required: false
+        type: string
+        default: test
+      github_user:
+        required: false
+        type: string
+        default: fm-cicd
+      skip_ci:
+        required: false
+        type: boolean
+        default: false
+      build_secrets:
+        description: >-
+          JSON array of up to 5 repository or organization secret names to pass to docker build as BuildKit
+          secrets, e.g. '["GEMFURY_PULL_TOKEN"]'. Each id is the name in lower case, so GEMFURY_PULL_TOKEN is
+          mounted with RUN --mount=type=secret,id=gemfury_pull_token. The caller must use secrets: inherit.
+        required: false
+        type: string
+        default: '[]'
+    secrets: {}
+
+env:
+  DOCKER_BUILDKIT: 1
+  GITHUB_USER: ${{ inputs.github_user }}
+  GITHUB_PASSWORD: ${{ secrets.API_TOKEN_GITHUB }}
+
+jobs:
+  ci:
+    if: ${{ !inputs.skip_ci }}
+    timeout-minutes: 60
+    runs-on: [self-hosted, large-runner]
+    steps:
+      - name: checkout repository
+        uses: actions/checkout@v6
+
+      - name: pull built image
+        run: |
+          docker pull ${{ inputs.image }}
+
+      - name: build ci image
+        env:
+          BUILD_SECRET_NAMES: ${{ inputs.build_secrets }}
+          # Expressions cannot loop, so each of the 5 slots is looked up by its index. Only the named secrets reach the runner.
+          BUILD_SECRET_0: ${{ fromJSON(inputs.build_secrets)[0] && secrets[fromJSON(inputs.build_secrets)[0]] || '' }}
+          BUILD_SECRET_1: ${{ fromJSON(inputs.build_secrets)[1] && secrets[fromJSON(inputs.build_secrets)[1]] || '' }}
+          BUILD_SECRET_2: ${{ fromJSON(inputs.build_secrets)[2] && secrets[fromJSON(inputs.build_secrets)[2]] || '' }}
+          BUILD_SECRET_3: ${{ fromJSON(inputs.build_secrets)[3] && secrets[fromJSON(inputs.build_secrets)[3]] || '' }}
+          BUILD_SECRET_4: ${{ fromJSON(inputs.build_secrets)[4] && secrets[fromJSON(inputs.build_secrets)[4]] || '' }}
+        run: |
+          # Optional extra BuildKit secrets, named by the build_secrets input.
+          BUILD_SECRET_ARGS=""
+          if ! echo "$BUILD_SECRET_NAMES" | jq -e 'type == "array" and length <= 5 and all(.[]; type == "string" and test("^[A-Za-z_][A-Za-z0-9_]*$"))' > /dev/null 2>&1 ; then
+            echo "::error::build_secrets must be a JSON array of at most 5 secret names (letters, digits, underscores)"
+            exit 1
+          fi
+          i=0
+          for NAME in $(echo "$BUILD_SECRET_NAMES" | jq -r '.[]') ; do
+            if [ -z "$(printenv "BUILD_SECRET_$i")" ] ; then
+              echo "::error::Secret $NAME is empty or not passed. Does the caller use secrets: inherit?"
+              exit 1
+            fi
+            BUILD_SECRET_ARGS="$BUILD_SECRET_ARGS --secret id=$(echo "$NAME" | tr A-Z a-z),env=BUILD_SECRET_$i"
+            i=$((i+1))
+          done
+
+          docker build --progress=plain --build-arg BUILDKIT_INLINE_CACHE=1 \
+            --secret id=github_user,env=GITHUB_USER \
+            --secret id=github_password,env=GITHUB_PASSWORD \
+            $BUILD_SECRET_ARGS \
+            --cache-from ${{ inputs.image }} \
+            --target ${{ inputs.target }} \
+            -t ${{ inputs.ci_image }} \
+            -f ${{ inputs.dockerfile }} .
+
+      - name: prepare environment
+        run: |
+          mkdir -p ./coverage ./tmp ./log
+          chown -R 1000:1000 ./coverage ./tmp ./log
+
+      - name: run command
+        shell: bash
+        run: ${{ inputs.command }}
+
+      - name: check coverage data
+        run: |
+          COVERAGE_GENERATED=$([ "$(ls -A ./coverage/)" ] && echo true || echo false)
+          echo "COVERAGE_GENERATED=${COVERAGE_GENERATED}" >> $GITHUB_ENV
+          COMMAND_SHA=$(echo "${{ inputs.command }}" | sha256sum | cut -c1-8)
+          echo "COMMAND_SHA=${COMMAND_SHA}" >> $GITHUB_ENV
+
+      - name: upload coverage files
+        if: ${{ env.COVERAGE_GENERATED == 'true' }}
+        uses: actions/upload-artifact@v6
+        with:
+          name: coverage-${{ env.COMMAND_SHA }}
+          path: ./coverage
+          retention-days: 7
