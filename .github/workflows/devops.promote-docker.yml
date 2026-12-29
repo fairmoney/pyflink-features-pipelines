@@ -1,0 +1,77 @@
+name: DevOps Workflow called to promote a validated image to production
+on:
+  workflow_call:
+    inputs:
+      image:
+        type: string
+        required: true
+      aws_credentials:
+        description: >-
+          Which AWS credentials the job pulls and pushes with. runner (default): the runner's, shared by every
+          repository. repository-scoped: the role ci-image-push, which reaches only the ECR repositories tagged
+          github_repository_id = the calling repository's ID, and in production only from jobs of the master
+          branch. The calling job then needs permissions id-token: write and contents: read.
+        required: false
+        type: string
+        default: runner
+    outputs:
+      image:
+        description: The resulting image
+        value: ${{ jobs.pull_request_build.outputs.image }}
+    secrets: {}
+env:
+  PRODUCTION_REGISTRY: 878858384475.dkr.ecr.eu-west-1.amazonaws.com
+  NON_PROD_REGISTRY: 027159582536.dkr.ecr.eu-west-1.amazonaws.com
+jobs:
+  promote_docker:
+    timeout-minutes: 60
+    runs-on: [self-hosted, standard-runner]
+    outputs:
+      image: ${{ steps.push.outputs.IMAGE }}
+    steps:
+      - name: check the aws_credentials input
+        if: inputs.aws_credentials != 'runner' && inputs.aws_credentials != 'repository-scoped'
+        run: |
+          echo "::error::aws_credentials must be runner or repository-scoped"
+          exit 1
+
+      - name: get production image name
+        run: |
+          IMAGE=$(echo ${{ inputs.image }} | sed "s/^${{ env.NON_PROD_REGISTRY }}/${{ env.PRODUCTION_REGISTRY }}/")
+          echo "TARGET_IMAGE=${IMAGE}" >> $GITHUB_ENV
+
+      # Opt-in: one role per account for every repository, limited to the ECR repositories of the calling repository.
+      # A repository opts in with aws_credentials: repository-scoped; without it the job pulls and pushes with the
+      # runner's AWS credentials.
+      # The action exchanges the job's GitHub OIDC token at the account's identity pool and exports the credentials of
+      # the role the pool grants, replacing the ones exported before it: the pull runs under the non-prod role and the
+      # push under the production one. No docker login: the runner's docker config has the ecr-login credential
+      # helper, which reads the exported credentials before the runner's own and does not fall back to them.
+      - name: get non-prod AWS credentials from the identity pool
+        if: inputs.aws_credentials == 'repository-scoped'
+        uses: fairmoney/github-actions/actions/aws-credentials/identity-pool@v1
+        with:
+          identity-pool-id: ${{ vars.AWS_NON_PROD_IDENTITY_POOL_ID }}
+          aws-region: eu-west-1
+
+      - name: pull image from non-prod
+        run: |
+          docker pull ${{ inputs.image }}
+          docker tag ${{ inputs.image }} ${{ env.TARGET_IMAGE }}
+
+      - name: get production AWS credentials from the identity pool
+        if: inputs.aws_credentials == 'repository-scoped'
+        uses: fairmoney/github-actions/actions/aws-credentials/identity-pool@v1
+        with:
+          identity-pool-id: ${{ vars.AWS_PRODUCTION_IDENTITY_POOL_ID }}
+          aws-region: eu-west-1
+
+      - name: push image to production
+        run: |
+          docker push ${{ env.TARGET_IMAGE }}
+
+      - name: generate report
+        run: |
+          echo "# Production image" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "\`${{ env.TARGET_IMAGE }}\`" >> $GITHUB_STEP_SUMMARY
